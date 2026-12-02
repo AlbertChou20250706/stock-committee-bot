@@ -15,6 +15,16 @@ _symbol_names = json.loads(SYMBOL_NAMES_PATH.read_text(encoding="utf-8"))
 
 INSTITUTIONAL_WINDOW_DAYS = 5  # a calendar trading week's worth of sessions
 
+# How many consecutive trailing NaN-Close rows we'll silently trim before treating it
+# as a real data-feed gap instead of "today's close hasn't settled yet". A generous
+# margin for a long weekend/holiday (at most 1-2 rows in practice) -- not a knob to
+# raise casually. Found the hard way (2026-11): yfinance/Yahoo went on returning NaN
+# Close for TWSE tickers for *weeks*, and an unbounded version of this loop kept
+# trimming all the way back to the last genuinely valid row (2026-10-23) and silently
+# reported that five-week-old data as current, because enough rows were still left to
+# pass the length check below. Never again: past this bound, fail loudly instead.
+MAX_UNSETTLED_TRIM = 3
+
 
 def symbol_name(symbol: str) -> str:
     return _symbol_names.get(symbol, symbol)
@@ -27,8 +37,18 @@ def fetch_price_window(symbol: str, lookback_days: int):
     # session can already appear as a row with Open filled in but Close
     # still NaN. Drop any such not-yet-settled trailing rows and fall back
     # to the last settled day, instead of discarding the whole symbol.
+    trimmed = 0
     while not history.empty and not math.isfinite(history["Close"].iloc[-1]):
         history = history.iloc[:-1]
+        trimmed += 1
+        if trimmed > MAX_UNSETTLED_TRIM:
+            raise RuntimeError(
+                f"price feed for {symbol} has more than {MAX_UNSETTLED_TRIM} consecutive "
+                "unsettled/NaN trailing Close rows -- this looks like a real data-feed "
+                "gap (e.g. yfinance/Yahoo not returning recent TWSE data), not just "
+                "today's close not having settled yet. Refusing to silently fall back "
+                "to older data; see the version history note above this constant."
+            )
     window = history.tail(lookback_days + 1)
     if len(window) < lookback_days + 1:
         raise RuntimeError(
